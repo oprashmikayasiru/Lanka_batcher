@@ -12,7 +12,7 @@ from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.messages import GetScheduledHistoryRequest
-from telethon.tl.types import BotCommand, BotCommandScopeDefault
+from telethon.tl.types import BotCommand, BotCommandScopeDefault, Message
 
 # ================= LOGGING =================
 logging.basicConfig(
@@ -166,22 +166,28 @@ async def sync_missing_from_channel():
         logger.error(f"Channel sync error: {e}")
 
 # ================= SCHEDULE INSPECTION & AUTO-FILL LOGIC =================
-async def get_post_bot_schedule_breakdown(schedule_time_str: str) -> dict:
+async def get_post_bot_schedule_breakdown(schedule_time_str: str, quota: int) -> dict:
     """
-    Fetches ALL scheduled messages (up to Telegram's 100 limit) via GetScheduledHistoryRequest
-    so earlier days (e.g., Dec 11, Dec 12) are never truncated when newer days are scheduled.
+    2-Way Detection:
+    1) Checks tracked DB message IDs (`sched_log_col`) and exact `schedule_time_str` slot.
+    2) Any message scheduled outside `schedule_time_str` is counted as Manual.
+    3) If a day has MORE than `quota` posts scheduled inside the `schedule_time_str` slot
+       (e.g., 11 or 12 posts at 15:30 because manual posts were placed in the same slot),
+       the overflow (`same_slot_count - quota`) is also counted as Manual!
     Returns {"YYYY-MM-DD": {"auto": int, "manual": int}}.
     """
     tracked_docs = await sched_log_col.find({}).to_list(length=500)
     tracked_auto_ids = {d["msg_id"] for d in tracked_docs if "msg_id" in d}
 
-    breakdown = {}
+    raw_days = {}
     try:
         peer = await user_client.get_input_entity(POST_BOT)
         history = await user_client(GetScheduledHistoryRequest(peer=peer, hash=0))
         sched_msgs = getattr(history, "messages", []) or []
 
         for m in sched_msgs:
+            if not isinstance(m, Message):
+                continue
             msg_date = getattr(m, "date", None)
             if not msg_date:
                 continue
@@ -192,15 +198,34 @@ async def get_post_bot_schedule_breakdown(schedule_time_str: str) -> dict:
             day_key = dt_lk.strftime("%Y-%m-%d")
             hhmm = dt_lk.strftime("%H:%M")
 
-            if day_key not in breakdown:
-                breakdown[day_key] = {"auto": 0, "manual": 0}
+            if day_key not in raw_days:
+                raw_days[day_key] = {"tracked_auto": 0, "untracked_same_slot": 0, "other_slot": 0}
 
-            if m.id in tracked_auto_ids or hhmm == schedule_time_str:
-                breakdown[day_key]["auto"] += 1
+            if m.id in tracked_auto_ids:
+                raw_days[day_key]["tracked_auto"] += 1
+            elif hhmm == schedule_time_str:
+                raw_days[day_key]["untracked_same_slot"] += 1
             else:
-                breakdown[day_key]["manual"] += 1
+                raw_days[day_key]["other_slot"] += 1
     except Exception as e:
         logger.error(f"Error reading scheduled history from {POST_BOT}: {e}")
+
+    breakdown = {}
+    for day_key, counts in raw_days.items():
+        t_auto = counts["tracked_auto"]
+        u_same = counts["untracked_same_slot"]
+        other = counts["other_slot"]
+
+        # Up to `quota` total posts in the auto time-slot count as normal/auto posts;
+        # anything above `quota` in that same time-slot is treated as extra manual posts.
+        remaining_auto_cap = max(0, quota - t_auto)
+        adopted_normal = min(u_same, remaining_auto_cap)
+        overflow_manual = max(0, u_same - adopted_normal)
+
+        breakdown[day_key] = {
+            "auto": t_auto + adopted_normal,
+            "manual": other + overflow_manual
+        }
 
     return breakdown
 
@@ -330,7 +355,7 @@ async def run_rolling_7day_topup() -> dict:
         default_caption = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
         hours, minutes = map(int, s_time.split(":"))
 
-        breakdown = await get_post_bot_schedule_breakdown(s_time)
+        breakdown = await get_post_bot_schedule_breakdown(s_time, quota)
         now_lk = datetime.now(COLOMBO_TZ)
 
         plan = []  # list of (day_str, target_dt_utc)
@@ -422,7 +447,7 @@ async def build_schedule_view():
     cfg = await get_config()
     b_size = cfg.get("batch_size", 10)
     s_time = cfg.get("schedule_time", "15:30")
-    breakdown = await get_post_bot_schedule_breakdown(s_time)
+    breakdown = await get_post_bot_schedule_breakdown(s_time, b_size)
     now_lk = datetime.now(COLOMBO_TZ)
 
     lines = [f"🗓 **WEEK SCHEDULE (Auto: {b_size}/day)**\n"]
@@ -645,6 +670,7 @@ async def auto_scheduler_loop():
                 today_date = now_lk.date()
                 today_str = today_date.strftime("%Y-%m-%d")
 
+                quota = cfg.get("batch_size", 10)
                 s_time = cfg.get("schedule_time", "15:30")
                 hh, mm = map(int, s_time.split(":"))
                 trigger_dt_today = now_lk.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -688,7 +714,7 @@ async def auto_scheduler_loop():
                 # Daily evening check (after 20:00 SL time) if tomorrow's manual post is missing
                 if now_lk.hour >= 20 and cfg.get("last_manual_warn_date") != today_str:
                     await update_config({"last_manual_warn_date": today_str})
-                    breakdown = await get_post_bot_schedule_breakdown(s_time)
+                    breakdown = await get_post_bot_schedule_breakdown(s_time, quota)
                     tmr_lk = now_lk + timedelta(days=1)
                     tmr_str = tmr_lk.strftime("%Y-%m-%d")
                     tmr_label = tmr_lk.strftime("%b %d")
