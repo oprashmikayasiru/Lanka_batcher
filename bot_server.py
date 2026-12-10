@@ -11,6 +11,7 @@ from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, MessageNotModifiedError
 from telethon.tl.functions.bots import SetBotCommandsRequest
+from telethon.tl.functions.messages import GetScheduledHistoryRequest
 from telethon.tl.types import BotCommand, BotCommandScopeDefault
 
 # ================= LOGGING =================
@@ -167,22 +168,27 @@ async def sync_missing_from_channel():
 # ================= SCHEDULE INSPECTION & AUTO-FILL LOGIC =================
 async def get_post_bot_schedule_breakdown(schedule_time_str: str) -> dict:
     """
-    Returns {
-      "YYYY-MM-DD": {"auto": int, "manual": int}
-    }
-    Uses both DB tracked auto_msg_ids and schedule_time matching so changing
-    schedule_time never confuses existing auto posts with manual posts.
+    Fetches ALL scheduled messages (up to Telegram's 100 limit) via GetScheduledHistoryRequest
+    so earlier days (e.g., Dec 11, Dec 12) are never truncated when newer days are scheduled.
+    Returns {"YYYY-MM-DD": {"auto": int, "manual": int}}.
     """
     tracked_docs = await sched_log_col.find({}).to_list(length=500)
     tracked_auto_ids = {d["msg_id"] for d in tracked_docs if "msg_id" in d}
 
     breakdown = {}
     try:
-        sched_msgs = await user_client.get_messages(POST_BOT, scheduled=True, limit=100)
+        peer = await user_client.get_input_entity(POST_BOT)
+        history = await user_client(GetScheduledHistoryRequest(peer=peer, hash=0))
+        sched_msgs = getattr(history, "messages", []) or []
+
         for m in sched_msgs:
-            if not m or not m.date:
+            msg_date = getattr(m, "date", None)
+            if not msg_date:
                 continue
-            dt_lk = m.date.astimezone(COLOMBO_TZ)
+            if msg_date.tzinfo is None:
+                msg_date = msg_date.replace(tzinfo=timezone.utc)
+
+            dt_lk = msg_date.astimezone(COLOMBO_TZ)
             day_key = dt_lk.strftime("%Y-%m-%d")
             hhmm = dt_lk.strftime("%H:%M")
 
@@ -194,7 +200,7 @@ async def get_post_bot_schedule_breakdown(schedule_time_str: str) -> dict:
             else:
                 breakdown[day_key]["manual"] += 1
     except Exception as e:
-        logger.error(f"Error reading scheduled messages from {POST_BOT}: {e}")
+        logger.error(f"Error reading scheduled history from {POST_BOT}: {e}")
 
     return breakdown
 
