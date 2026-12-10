@@ -1,9 +1,8 @@
 import os
 import re
-import time
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
@@ -42,19 +41,20 @@ PORT = int(os.environ.get("PORT", "10000"))
 
 COLOMBO_TZ = ZoneInfo("Asia/Colombo")
 DEFAULT_CAPTION_INIT = "🔥Hot Lanka Exclusive 🔥"
+LOW_QUEUE_THRESHOLD = 20
 
 # ================= GLOBAL REFERENCES (INITIALIZED INSIDE RUNNING LOOP) =================
 mongo_client = None
 db = None
 queue_col = None
 config_col = None
+sched_log_col = None
 user_client: TelegramClient | None = None
 bot_client: TelegramClient | None = None
 
 batch_lock = asyncio.Lock()
 admin_input_state = {}      # {user_id: {"mode": ..., "panel_msg_id": ...}}
 media_group_buffer = {}     # {grouped_id: {"photo": msg, "video": msg, "task": asyncio.Task}}
-viewer_state = {}           # {msg_id: {"index": 0, "show_video": False}}
 
 # ================= DATABASE HELPERS =================
 async def get_config() -> dict:
@@ -66,7 +66,9 @@ async def get_config() -> dict:
             "batch_size": 10,
             "schedule_time": "15:30",
             "default_caption": DEFAULT_CAPTION_INIT,
-            "last_auto_run_date": ""
+            "next_trigger_date": "",
+            "last_low_queue_alert_date": "",
+            "last_manual_warn_date": ""
         }
         await config_col.insert_one(cfg)
     return cfg
@@ -162,8 +164,41 @@ async def sync_missing_from_channel():
     except Exception as e:
         logger.error(f"Channel sync error: {e}")
 
-# ================= SEQUENTIAL PROCESSING PIPELINE =================
-async def wait_for_file_bot_link(last_bot_msg_id: int, timeout_sec: int = 35) -> str | None:
+# ================= SCHEDULE INSPECTION & AUTO-FILL LOGIC =================
+async def get_post_bot_schedule_breakdown(schedule_time_str: str) -> dict:
+    """
+    Returns {
+      "YYYY-MM-DD": {"auto": int, "manual": int}
+    }
+    Uses both DB tracked auto_msg_ids and schedule_time matching so changing
+    schedule_time never confuses existing auto posts with manual posts.
+    """
+    tracked_docs = await sched_log_col.find({}).to_list(length=500)
+    tracked_auto_ids = {d["msg_id"] for d in tracked_docs if "msg_id" in d}
+
+    breakdown = {}
+    try:
+        sched_msgs = await user_client.get_messages(POST_BOT, scheduled=True, limit=100)
+        for m in sched_msgs:
+            if not m or not m.date:
+                continue
+            dt_lk = m.date.astimezone(COLOMBO_TZ)
+            day_key = dt_lk.strftime("%Y-%m-%d")
+            hhmm = dt_lk.strftime("%H:%M")
+
+            if day_key not in breakdown:
+                breakdown[day_key] = {"auto": 0, "manual": 0}
+
+            if m.id in tracked_auto_ids or hhmm == schedule_time_str:
+                breakdown[day_key]["auto"] += 1
+            else:
+                breakdown[day_key]["manual"] += 1
+    except Exception as e:
+        logger.error(f"Error reading scheduled messages from {POST_BOT}: {e}")
+
+    return breakdown
+
+async def wait_for_file_bot_link(last_bot_msg_id: int, timeout_sec: int = 40) -> str | None:
     for _ in range(timeout_sec):
         await asyncio.sleep(1.0)
         try:
@@ -180,7 +215,12 @@ async def wait_for_file_bot_link(last_bot_msg_id: int, timeout_sec: int = 35) ->
             logger.error(f"Error polling {FILE_STORE_BOT}: {e}")
     return None
 
-async def process_single_queue_item(item: dict, default_caption: str, schedule_dt_utc: datetime | None) -> bool:
+async def process_single_queue_item(
+    item: dict,
+    default_caption: str,
+    schedule_dt_utc: datetime | None,
+    target_day_str: str | None = None
+) -> bool:
     video_msg_id = item["video_msg_id"]
     photo_msg_id = item["photo_msg_id"]
 
@@ -193,31 +233,50 @@ async def process_single_queue_item(item: dict, default_caption: str, schedule_d
             await queue_col.delete_one({"_id": item["_id"]})
             return False
 
-        last_bot_msg_id = 0
-        recent = await user_client.get_messages(FILE_STORE_BOT, limit=3)
-        for m in recent:
-            if not m.out:
-                last_bot_msg_id = m.id
+        file_link = None
+        for attempt in range(2):
+            last_bot_msg_id = 0
+            recent = await user_client.get_messages(FILE_STORE_BOT, limit=3)
+            for m in recent:
+                if not m.out:
+                    last_bot_msg_id = m.id
+                    break
+
+            await user_client.send_file(
+                entity=FILE_STORE_BOT,
+                file=video_msg.media,
+                caption="HotLanka"
+            )
+
+            file_link = await wait_for_file_bot_link(last_bot_msg_id, timeout_sec=40)
+            if file_link:
                 break
+            if attempt == 0:
+                logger.warning(f"Retrying link fetch for video {video_msg_id} after 5s...")
+                await asyncio.sleep(5.0)
 
-        await user_client.send_file(
-            entity=FILE_STORE_BOT,
-            file=video_msg.media,
-            caption="HotLanka"
-        )
-
-        file_link = await wait_for_file_bot_link(last_bot_msg_id, timeout_sec=35)
         if not file_link:
-            logger.error(f"Timeout waiting for link on video {video_msg_id}")
+            logger.error(f"Failed getting link after retry for video {video_msg_id}")
             return False
 
         post_payload = f"{default_caption}\n\n{file_link}"
-        await user_client.send_file(
+        sent_msg = await user_client.send_file(
             entity=POST_BOT,
             file=photo_msg.media,
             caption=post_payload,
             schedule=schedule_dt_utc
         )
+
+        if schedule_dt_utc and sent_msg and target_day_str:
+            await sched_log_col.update_one(
+                {"msg_id": sent_msg.id},
+                {"$set": {
+                    "msg_id": sent_msg.id,
+                    "day_str": target_day_str,
+                    "created_at": datetime.now(timezone.utc)
+                }},
+                upsert=True
+            )
 
         await user_client.delete_messages(STORAGE_CHANNEL_ID, [photo_msg_id, video_msg_id])
         await queue_col.delete_one({"_id": item["_id"]})
@@ -232,57 +291,87 @@ async def process_single_queue_item(item: dict, default_caption: str, schedule_d
         logger.error(f"Failed processing item {video_msg_id}: {e}")
         return False
 
-def compute_next_schedule_utc(time_str: str) -> datetime:
-    hours, minutes = map(int, time_str.split(":"))
-    now_lk = datetime.now(COLOMBO_TZ)
-    target_lk = now_lk.replace(hour=hours, minute=minutes, second=0, microsecond=0)
-    if target_lk <= now_lk:
-        target_lk += timedelta(days=1)
-    return target_lk.astimezone(timezone.utc).replace(tzinfo=None)
-
-async def run_batch_pipeline(limit_count: int | None = None, specific_item_id=None, progress_callback=None) -> tuple[int, int]:
+async def post_single_now() -> tuple[bool, str]:
     if batch_lock.locked():
-        return 0, 0
+        return False, "Another task is currently running."
 
     async with batch_lock:
         cfg = await get_config()
         default_caption = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
-        schedule_time_str = cfg.get("schedule_time", "15:30")
-
-        if specific_item_id:
-            item = await queue_col.find_one({"_id": specific_item_id})
-            items = [item] if item else []
-            base_schedule_utc = None
-        else:
-            count = limit_count or cfg.get("batch_size", 10)
-            all_items = await get_ordered_queue()
-            items = all_items[:count]
-            base_schedule_utc = compute_next_schedule_utc(schedule_time_str)
-
+        items = await get_ordered_queue()
         if not items:
-            return 0, 0
+            return False, "Queue is empty!"
 
-        success_count = 0
-        total = len(items)
+        target = items[0]
+        ok = await process_single_queue_item(target, default_caption, schedule_dt_utc=None)
+        if ok:
+            return True, f"Posted: {target.get('file_name', 'Video')}"
+        return False, "Failed to post item. Check logs."
 
-        for idx, item in enumerate(items, start=1):
-            if progress_callback:
-                await progress_callback(idx, total, item.get("file_name", ""))
+async def run_rolling_7day_topup() -> dict:
+    """
+    Checks the next 7 days (Day +1 to Day +7).
+    For any day with fewer than `batch_size` auto posts, schedules the missing count
+    at the exact `schedule_time` on that day (no second/minute offsets).
+    """
+    if batch_lock.locked():
+        return {"locked": True, "scheduled": 0, "needed": 0, "remaining_queue": 0}
 
-            item_sched = None
-            if base_schedule_utc:
-                item_sched = base_schedule_utc + timedelta(seconds=(idx - 1) * 2)
+    async with batch_lock:
+        cfg = await get_config()
+        quota = cfg.get("batch_size", 10)
+        s_time = cfg.get("schedule_time", "15:30")
+        default_caption = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
+        hours, minutes = map(int, s_time.split(":"))
 
-            ok = await process_single_queue_item(item, default_caption, item_sched)
+        breakdown = await get_post_bot_schedule_breakdown(s_time)
+        now_lk = datetime.now(COLOMBO_TZ)
+
+        plan = []  # list of (day_str, target_dt_utc)
+        for offset in range(1, 8):
+            day_lk = now_lk + timedelta(days=offset)
+            day_str = day_lk.strftime("%Y-%m-%d")
+            existing_auto = breakdown.get(day_str, {}).get("auto", 0)
+            missing = max(0, quota - existing_auto)
+            if missing > 0:
+                target_lk = day_lk.replace(hour=hours, minute=minutes, second=0, microsecond=0)
+                target_utc = target_lk.astimezone(timezone.utc).replace(tzinfo=None)
+                for _ in range(missing):
+                    plan.append((day_str, target_utc))
+
+        needed_total = len(plan)
+        if needed_total == 0:
+            rem = await get_ordered_queue()
+            return {"locked": False, "scheduled": 0, "needed": 0, "remaining_queue": len(rem)}
+
+        queue_items = await get_ordered_queue()
+        to_process = min(needed_total, len(queue_items))
+        scheduled_ok = 0
+
+        for idx in range(to_process):
+            item = queue_items[idx]
+            day_str, target_utc = plan[idx]
+            ok = await process_single_queue_item(
+                item=item,
+                default_caption=default_caption,
+                schedule_dt_utc=target_utc,
+                target_day_str=day_str
+            )
             if ok:
-                success_count += 1
+                scheduled_ok += 1
 
-            if idx < total:
+            if idx < to_process - 1:
                 await asyncio.sleep(4.0)
 
-        return success_count, total
+        rem = await get_ordered_queue()
+        return {
+            "locked": False,
+            "scheduled": scheduled_ok,
+            "needed": needed_total,
+            "remaining_queue": len(rem)
+        }
 
-# ================= SINGLE-MESSAGE ADMIN PANEL UI =================
+# ================= SINGLE-MESSAGE ADMIN PANEL UI (CLEAN TEXT, NO BLUE BACKTICKS) =================
 async def build_main_panel():
     cfg = await get_config()
     items = await get_ordered_queue()
@@ -294,19 +383,20 @@ async def build_main_panel():
 
     days_est = round(q_len / b_size, 1) if b_size > 0 else 0
     status_str = "🟢 ACTIVE" if active else "🔴 PAUSED"
+    cap_preview = f"{cap[:35]}..." if len(cap) > 35 else cap
 
     text = (
         f"⚙️ **HOT LANKA CONTROL PANEL**\n\n"
         f"• **Status:** {status_str}\n"
-        f"• **Queue:** `{q_len}` Items (~{days_est} Days)\n"
-        f"• **Batch:** `{b_size}` | ⏰ `{s_time}`\n"
-        f"• **Caption:** `{cap[:35]}{'...' if len(cap) > 35 else ''}`"
+        f"• **Queue:** {q_len} Items (~{days_est} Days)\n"
+        f"• **Batch:** {b_size} | ⏰ {s_time}\n"
+        f"• **Caption:** {cap_preview}"
     )
 
     buttons = [
         [
             Button.inline("🚀 Post Now", b"panel_post_confirm"),
-            Button.inline("🖼 View Queue", b"viewer_open")
+            Button.inline("🗓 Schedule", b"panel_schedule")
         ],
         [
             Button.inline(f"📦 Batch: {b_size}", b"menu_batch"),
@@ -322,72 +412,26 @@ async def build_main_panel():
     ]
     return text, buttons
 
-async def render_media_viewer(event, index: int, show_video: bool = False, replace_text_msg: bool = False):
-    items = await get_ordered_queue()
-    total = len(items)
+async def build_schedule_view():
+    cfg = await get_config()
+    b_size = cfg.get("batch_size", 10)
+    s_time = cfg.get("schedule_time", "15:30")
+    breakdown = await get_post_bot_schedule_breakdown(s_time)
+    now_lk = datetime.now(COLOMBO_TZ)
 
-    if total == 0:
-        text, buttons = await build_main_panel()
-        msg_text = "⚠️ **Queue is empty!** Upload videos via PC Uploader first.\n\n" + text
-        if replace_text_msg:
-            await event.edit(msg_text, buttons=buttons)
+    lines = [f"🗓 **WEEK SCHEDULE (Auto: {b_size}/day)**\n"]
+    for offset in range(1, 8):
+        day_lk = now_lk + timedelta(days=offset)
+        day_str = day_lk.strftime("%Y-%m-%d")
+        label = day_lk.strftime("%b %d %a")
+        m_cnt = breakdown.get(day_str, {}).get("manual", 0)
+        if m_cnt > 0:
+            lines.append(f"✅ {label} — +{m_cnt} Manual")
         else:
-            await event.delete()
-            await bot_client.send_message(event.chat_id, msg_text, buttons=buttons)
-        return
+            lines.append(f"❌ {label} — No Manual")
 
-    index = max(0, min(index, total - 1))
-    item = items[index]
-
-    target_msg_id = item["video_msg_id"] if show_video else item["photo_msg_id"]
-    ch_msg = await user_client.get_messages(STORAGE_CHANNEL_ID, ids=target_msg_id)
-
-    if not ch_msg or not ch_msg.media:
-        await queue_col.delete_one({"_id": item["_id"]})
-        await render_media_viewer(event, index, False, replace_text_msg=replace_text_msg)
-        return
-
-    ext = ".mp4" if show_video else ".jpg"
-    tmp_path = f"/tmp/preview_{item['video_msg_id']}_{int(time.time())}{ext}"
-    await user_client.download_media(ch_msg.media, file=tmp_path)
-
-    media_type_label = "🎬 Video" if show_video else "🖼 Thumbnail"
-    caption = (
-        f"{media_type_label} — **Queue Item #{index + 1} of {total}**\n"
-        f"📄 `{item['file_name']}` ({item['size_mb']})"
-    )
-
-    toggle_btn = Button.inline("🖼 Show Thumbnail", b"viewer_toggle_media") if show_video else Button.inline("🎬 Watch Video", b"viewer_toggle_media")
-
-    buttons = [
-        [
-            Button.inline("⬅️ Prev", b"viewer_prev"),
-            Button.inline(f"{index + 1} / {total}", b"viewer_noop"),
-            Button.inline("Next ➡️", b"viewer_next")
-        ],
-        [toggle_btn],
-        [Button.inline("🚀 Post This Now", b"viewer_post_this")],
-        [
-            Button.inline("⬆️ Move to Top", b"viewer_move_top"),
-            Button.inline("🗑 Delete", b"viewer_delete")
-        ],
-        [Button.inline("⬅️ Back to Panel", b"viewer_back_panel")]
-    ]
-
-    try:
-        if replace_text_msg:
-            await event.delete()
-            sent = await bot_client.send_file(event.chat_id, file=tmp_path, caption=caption, buttons=buttons)
-            viewer_state[sent.id] = {"index": index, "show_video": show_video}
-        else:
-            await event.edit(caption, file=tmp_path, buttons=buttons)
-            viewer_state[event.message_id] = {"index": index, "show_video": show_video}
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
+    buttons = [[Button.inline("⬅️ Back", b"panel_back")]]
+    return "\n".join(lines), buttons
 
 # ================= REGISTER EVENT HANDLERS =================
 def is_admin(event) -> bool:
@@ -465,6 +509,11 @@ def register_handlers():
                 await event.edit(text, buttons=buttons)
                 await event.answer("Refreshed")
 
+            elif data == "panel_schedule":
+                await event.answer("Checking schedule...")
+                text, buttons = await build_schedule_view()
+                await event.edit(text, buttons=buttons)
+
             elif data == "toggle_status":
                 cfg = await get_config()
                 new_state = not cfg.get("active", True)
@@ -479,18 +528,18 @@ def register_handlers():
                     [Button.inline("20", b"set_batch_20"), Button.inline("✏️ Custom", b"custom_batch")],
                     [Button.inline("⬅️ Back", b"panel_back")]
                 ]
-                await event.edit("📦 **Select Daily Batch Size:**", buttons=buttons)
+                await event.edit("📦 **Select Daily Quota:**", buttons=buttons)
 
             elif data.startswith("set_batch_"):
                 num = int(data.split("_")[-1])
                 await update_config({"batch_size": num})
                 text, buttons = await build_main_panel()
                 await event.edit(text, buttons=buttons)
-                await event.answer(f"Batch set to {num}")
+                await event.answer(f"Quota set to {num}")
 
             elif data == "custom_batch":
                 admin_input_state[event.sender_id] = {"mode": "awaiting_batch", "panel_msg_id": event.message_id}
-                await event.edit("✏️ Send batch number (1 - 50) or /cancel:", buttons=[[Button.inline("⬅️ Back", b"panel_back")]])
+                await event.edit("✏️ Send daily quota number (1 - 50) or /cancel:", buttons=[[Button.inline("⬅️ Back", b"panel_back")]])
 
             elif data == "menu_time":
                 buttons = [
@@ -499,7 +548,7 @@ def register_handlers():
                     [Button.inline("✏️ Type HH:MM", b"custom_time")],
                     [Button.inline("⬅️ Back", b"panel_back")]
                 ]
-                await event.edit("⏰ **Select Daily Schedule Time (SL Time):**", buttons=buttons)
+                await event.edit("⏰ **Select Schedule Time (SL Time):**", buttons=buttons)
 
             elif data.startswith("set_time_"):
                 t_str = data.replace("set_time_", "")
@@ -510,7 +559,7 @@ def register_handlers():
 
             elif data == "custom_time":
                 admin_input_state[event.sender_id] = {"mode": "awaiting_time", "panel_msg_id": event.message_id}
-                await event.edit("✏️ Send 24h time (e.g. `16:45`) or /cancel:", buttons=[[Button.inline("⬅️ Back", b"panel_back")]])
+                await event.edit("✏️ Send 24h time (e.g. 16:45) or /cancel:", buttons=[[Button.inline("⬅️ Back", b"panel_back")]])
 
             elif data == "menu_caption":
                 cfg = await get_config()
@@ -519,7 +568,7 @@ def register_handlers():
                     [Button.inline("✏️ Edit Caption", b"custom_caption")],
                     [Button.inline("⬅️ Back", b"panel_back")]
                 ]
-                await event.edit(f"📝 **Current Default Caption:**\n\n`{cur}`", buttons=buttons)
+                await event.edit(f"📝 **Current Default Caption:**\n\n{cur}", buttons=buttons)
 
             elif data == "custom_caption":
                 admin_input_state[event.sender_id] = {"mode": "awaiting_caption", "panel_msg_id": event.message_id}
@@ -532,103 +581,25 @@ def register_handlers():
 
             elif data == "panel_post_confirm":
                 if batch_lock.locked():
-                    await event.answer("Batch is already running!", alert=True)
+                    await event.answer("Task is already running!", alert=True)
                     return
-                cfg = await get_config()
-                b_size = cfg.get("batch_size", 10)
-                s_time = cfg.get("schedule_time", "15:30")
+                items = await get_ordered_queue()
+                if not items:
+                    await event.answer("Queue is empty!", alert=True)
+                    return
+                next_name = items[0].get("file_name", "Next video")
                 buttons = [
-                    [Button.inline("✅ Confirm", b"panel_post_run"), Button.inline("❌ Cancel", b"panel_back")]
+                    [Button.inline("✅ Post Now", b"panel_post_run"), Button.inline("❌ Cancel", b"panel_back")]
                 ]
-                await event.edit(f"🚀 **Schedule next `{b_size}` videos for `{s_time}`?**", buttons=buttons)
+                await event.edit(f"🚀 **Post next video immediately?**\n\n• {next_name}", buttons=buttons)
 
             elif data == "panel_post_run":
-                await event.answer("Starting batch...")
-
-                async def prog_cb(idx, total, fname):
-                    try:
-                        await event.edit(f"⏳ **Processing `{idx}/{total}`...**\n📄 `{fname}`")
-                    except Exception:
-                        pass
-
-                ok_cnt, tot_cnt = await run_batch_pipeline(progress_callback=prog_cb)
+                await event.answer("Posting now...")
+                await event.edit("⏳ **Posting next video to Post Bot...**", buttons=None)
+                ok, info_msg = await post_single_now()
                 text, buttons = await build_main_panel()
-                await event.edit(f"✅ **Done: {ok_cnt}/{tot_cnt} scheduled!**\n\n" + text, buttons=buttons)
-
-            elif data == "viewer_open":
-                await event.answer("Loading queue...")
-                await render_media_viewer(event, index=0, show_video=False, replace_text_msg=True)
-
-            elif data == "viewer_noop":
-                await event.answer()
-
-            elif data == "viewer_prev":
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                items = await get_ordered_queue()
-                if items:
-                    new_idx = (st["index"] - 1) % len(items)
-                    await render_media_viewer(event, index=new_idx, show_video=False, replace_text_msg=False)
-
-            elif data == "viewer_next":
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                items = await get_ordered_queue()
-                if items:
-                    new_idx = (st["index"] + 1) % len(items)
-                    await render_media_viewer(event, index=new_idx, show_video=False, replace_text_msg=False)
-
-            elif data == "viewer_toggle_media":
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                await event.answer("Loading media...")
-                await render_media_viewer(event, index=st["index"], show_video=not st["show_video"], replace_text_msg=False)
-
-            elif data == "viewer_move_top":
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                items = await get_ordered_queue()
-                if items and 0 <= st["index"] < len(items):
-                    target = items[st["index"]]
-                    min_order = items[0].get("priority_order", items[0]["video_msg_id"])
-                    await queue_col.update_one(
-                        {"_id": target["_id"]},
-                        {"$set": {"priority_order": min_order - 1}}
-                    )
-                    await event.answer("Moved to #1!")
-                    await render_media_viewer(event, index=0, show_video=False, replace_text_msg=False)
-
-            elif data == "viewer_delete":
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                items = await get_ordered_queue()
-                if items and 0 <= st["index"] < len(items):
-                    target = items[st["index"]]
-                    await user_client.delete_messages(
-                        STORAGE_CHANNEL_ID,
-                        [target["photo_msg_id"], target["video_msg_id"]]
-                    )
-                    await queue_col.delete_one({"_id": target["_id"]})
-                    await event.answer("Deleted from Storage!")
-                    await render_media_viewer(event, index=st["index"], show_video=False, replace_text_msg=False)
-
-            elif data == "viewer_post_this":
-                if batch_lock.locked():
-                    await event.answer("Another task is running!", alert=True)
-                    return
-                st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                items = await get_ordered_queue()
-                if items and 0 <= st["index"] < len(items):
-                    target = items[st["index"]]
-                    await event.answer("Posting this item now...")
-                    await event.edit(f"⏳ **Posting `{target['file_name']}` now...**", buttons=None)
-                    ok_cnt, _ = await run_batch_pipeline(specific_item_id=target["_id"])
-                    if ok_cnt > 0:
-                        await event.answer("Posted successfully!")
-                    else:
-                        await event.answer("Failed to post!", alert=True)
-                    await render_media_viewer(event, index=st["index"], show_video=False, replace_text_msg=False)
-
-            elif data == "viewer_back_panel":
-                viewer_state.pop(event.message_id, None)
-                await event.delete()
-                text, buttons = await build_main_panel()
-                await bot_client.send_message(event.chat_id, text, buttons=buttons)
+                prefix = f"✅ {info_msg}" if ok else f"⚠️ {info_msg}"
+                await event.edit(f"{prefix}\n\n{text}", buttons=buttons)
 
         except MessageNotModifiedError:
             await event.answer()
@@ -657,42 +628,74 @@ def register_handlers():
 
         media_group_buffer[gid]["task"] = asyncio.create_task(finalize_media_group(gid))
 
-# ================= DAILY AUTO-SCHEDULER BACKGROUND LOOP =================
-async def daily_auto_scheduler_loop():
+# ================= 3-DAY CYCLE AUTO-SCHEDULER & SILENT ALERTS =================
+async def auto_scheduler_loop():
     await asyncio.sleep(10)
     while True:
         try:
             cfg = await get_config()
             if cfg.get("active", True) and not batch_lock.locked():
                 now_lk = datetime.now(COLOMBO_TZ)
-                today_str = now_lk.strftime("%Y-%m-%d")
-                current_hhmm = now_lk.strftime("%H:%M")
-                target_hhmm = cfg.get("schedule_time", "15:30")
-                last_run = cfg.get("last_auto_run_date", "")
+                today_date = now_lk.date()
+                today_str = today_date.strftime("%Y-%m-%d")
 
-                if current_hhmm == target_hhmm and last_run != today_str:
-                    await update_config({"last_auto_run_date": today_str})
-                    logger.info(f"Triggering daily auto-batch at {current_hhmm} SL time")
+                s_time = cfg.get("schedule_time", "15:30")
+                hh, mm = map(int, s_time.split(":"))
+                trigger_dt_today = now_lk.replace(hour=hh, minute=mm, second=0, microsecond=0)
 
-                    ok_cnt, tot_cnt = await run_batch_pipeline()
-                    rem_items = await get_ordered_queue()
+                next_trigger_str = cfg.get("next_trigger_date", "")
+                if not next_trigger_str:
+                    next_trigger_str = today_str
+                    await update_config({"next_trigger_date": next_trigger_str})
 
-                    if tot_cnt == 0:
+                next_trigger_date = date.fromisoformat(next_trigger_str)
+
+                # Catch-up safe: runs on or after trigger_date once schedule_time has passed
+                should_run = (
+                    (today_date > next_trigger_date)
+                    or (today_date == next_trigger_date and now_lk >= trigger_dt_today)
+                )
+
+                if should_run:
+                    # Advance trigger by +3 days (2-day gap: e.g., Mon -> Thu -> Sun)
+                    upcoming_trigger = today_date + timedelta(days=3)
+                    await update_config({"next_trigger_date": upcoming_trigger.strftime("%Y-%m-%d")})
+                    logger.info(f"Running 3-day rolling 7-day top-up. Next trigger: {upcoming_trigger}")
+
+                    res = await run_rolling_7day_topup()
+
+                    # Silent on normal success; alert only if queue is empty/low
+                    if res["needed"] > 0 and res["scheduled"] < res["needed"]:
                         await bot_client.send_message(
                             ADMIN_ID,
-                            "⚠️ **Daily Auto-Schedule Alert:**\nStorage Channel queue is empty! Please upload more videos."
+                            f"⚠️ Queue low: scheduled {res['scheduled']}/{res['needed']} posts. Upload more videos."
                         )
-                    else:
+                        await update_config({"last_low_queue_alert_date": today_str})
+                    elif res["remaining_queue"] < LOW_QUEUE_THRESHOLD:
+                        if cfg.get("last_low_queue_alert_date") != today_str:
+                            await bot_client.send_message(
+                                ADMIN_ID,
+                                f"⚠️ Low queue: only {res['remaining_queue']} videos left."
+                            )
+                            await update_config({"last_low_queue_alert_date": today_str})
+
+                # Daily evening check (after 20:00 SL time) if tomorrow's manual post is missing
+                if now_lk.hour >= 20 and cfg.get("last_manual_warn_date") != today_str:
+                    await update_config({"last_manual_warn_date": today_str})
+                    breakdown = await get_post_bot_schedule_breakdown(s_time)
+                    tmr_lk = now_lk + timedelta(days=1)
+                    tmr_str = tmr_lk.strftime("%Y-%m-%d")
+                    tmr_label = tmr_lk.strftime("%b %d")
+                    if breakdown.get(tmr_str, {}).get("manual", 0) == 0:
                         await bot_client.send_message(
                             ADMIN_ID,
-                            f"✅ **Daily Auto-Schedule Completed!**\n\n"
-                            f"• Scheduled: `{ok_cnt}/{tot_cnt}` videos\n"
-                            f"• Remaining Queue: `{len(rem_items)}` items"
+                            f"⚠️ Tomorrow ({tmr_label}) manual post missing."
                         )
+
         except Exception as e:
             logger.error(f"Auto scheduler loop error: {e}")
 
-        await asyncio.sleep(25)
+        await asyncio.sleep(30)
 
 # ================= WEB SERVER FOR RENDER & UPTIMEROBOT =================
 async def handle_ping(request):
@@ -702,12 +705,13 @@ async def handle_root(request):
     return web.Response(text="HotLanka Controller Running", status=200)
 
 async def start_services():
-    global mongo_client, db, queue_col, config_col, user_client, bot_client
+    global mongo_client, db, queue_col, config_col, sched_log_col, user_client, bot_client
 
     mongo_client = AsyncIOMotorClient(MONGODB_URI)
     db = mongo_client["hotlanka_scheduler"]
     queue_col = db["storage_queue"]
     config_col = db["bot_config"]
+    sched_log_col = db["scheduled_log"]
 
     user_client = TelegramClient(
         StringSession(STRING_SESSION),
@@ -744,7 +748,7 @@ async def start_services():
     ))
 
     await sync_missing_from_channel()
-    asyncio.create_task(daily_auto_scheduler_loop())
+    asyncio.create_task(auto_scheduler_loop())
 
     app = web.Application()
     app.router.add_get("/", handle_root)
