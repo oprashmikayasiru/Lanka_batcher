@@ -1,0 +1,6 @@
+telethon==1.36.0
+motor==3.4.0
+pymongo==4.7.2
+aiohttp==3.9.5
+dnspython==2.6.1
+tzdata==2024.1
