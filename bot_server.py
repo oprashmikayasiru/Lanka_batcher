@@ -322,28 +322,29 @@ async def build_main_panel():
     ]
     return text, buttons
 
-async def render_media_viewer(event, index: int, show_video: bool = False):
+async def render_media_viewer(event, index: int, show_video: bool = False, replace_text_msg: bool = False):
     items = await get_ordered_queue()
     total = len(items)
 
     if total == 0:
         text, buttons = await build_main_panel()
-        await event.edit(
-            "⚠️ **Queue is empty!** Upload videos via PC Uploader first.\n\n" + text,
-            buttons=buttons
-        )
+        msg_text = "⚠️ **Queue is empty!** Upload videos via PC Uploader first.\n\n" + text
+        if replace_text_msg:
+            await event.edit(msg_text, buttons=buttons)
+        else:
+            await event.delete()
+            await bot_client.send_message(event.chat_id, msg_text, buttons=buttons)
         return
 
     index = max(0, min(index, total - 1))
     item = items[index]
-    viewer_state[event.message_id] = {"index": index, "show_video": show_video}
 
     target_msg_id = item["video_msg_id"] if show_video else item["photo_msg_id"]
     ch_msg = await user_client.get_messages(STORAGE_CHANNEL_ID, ids=target_msg_id)
 
     if not ch_msg or not ch_msg.media:
         await queue_col.delete_one({"_id": item["_id"]})
-        await render_media_viewer(event, index, False)
+        await render_media_viewer(event, index, False, replace_text_msg=replace_text_msg)
         return
 
     ext = ".mp4" if show_video else ".jpg"
@@ -374,7 +375,13 @@ async def render_media_viewer(event, index: int, show_video: bool = False):
     ]
 
     try:
-        await event.edit(caption, file=tmp_path, buttons=buttons)
+        if replace_text_msg:
+            await event.delete()
+            sent = await bot_client.send_file(event.chat_id, file=tmp_path, caption=caption, buttons=buttons)
+            viewer_state[sent.id] = {"index": index, "show_video": show_video}
+        else:
+            await event.edit(caption, file=tmp_path, buttons=buttons)
+            viewer_state[event.message_id] = {"index": index, "show_video": show_video}
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -550,7 +557,7 @@ def register_handlers():
 
             elif data == "viewer_open":
                 await event.answer("Loading queue...")
-                await render_media_viewer(event, index=0, show_video=False)
+                await render_media_viewer(event, index=0, show_video=False, replace_text_msg=True)
 
             elif data == "viewer_noop":
                 await event.answer()
@@ -560,19 +567,19 @@ def register_handlers():
                 items = await get_ordered_queue()
                 if items:
                     new_idx = (st["index"] - 1) % len(items)
-                    await render_media_viewer(event, index=new_idx, show_video=False)
+                    await render_media_viewer(event, index=new_idx, show_video=False, replace_text_msg=False)
 
             elif data == "viewer_next":
                 st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
                 items = await get_ordered_queue()
                 if items:
                     new_idx = (st["index"] + 1) % len(items)
-                    await render_media_viewer(event, index=new_idx, show_video=False)
+                    await render_media_viewer(event, index=new_idx, show_video=False, replace_text_msg=False)
 
             elif data == "viewer_toggle_media":
                 st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
-                await event.answer("Switching media...")
-                await render_media_viewer(event, index=st["index"], show_video=not st["show_video"])
+                await event.answer("Loading media...")
+                await render_media_viewer(event, index=st["index"], show_video=not st["show_video"], replace_text_msg=False)
 
             elif data == "viewer_move_top":
                 st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
@@ -585,7 +592,7 @@ def register_handlers():
                         {"$set": {"priority_order": min_order - 1}}
                     )
                     await event.answer("Moved to #1!")
-                    await render_media_viewer(event, index=0, show_video=False)
+                    await render_media_viewer(event, index=0, show_video=False, replace_text_msg=False)
 
             elif data == "viewer_delete":
                 st = viewer_state.get(event.message_id, {"index": 0, "show_video": False})
@@ -598,7 +605,7 @@ def register_handlers():
                     )
                     await queue_col.delete_one({"_id": target["_id"]})
                     await event.answer("Deleted from Storage!")
-                    await render_media_viewer(event, index=st["index"], show_video=False)
+                    await render_media_viewer(event, index=st["index"], show_video=False, replace_text_msg=False)
 
             elif data == "viewer_post_this":
                 if batch_lock.locked():
@@ -615,7 +622,7 @@ def register_handlers():
                         await event.answer("Posted successfully!")
                     else:
                         await event.answer("Failed to post!", alert=True)
-                    await render_media_viewer(event, index=st["index"], show_video=False)
+                    await render_media_viewer(event, index=st["index"], show_video=False, replace_text_msg=False)
 
             elif data == "viewer_back_panel":
                 viewer_state.pop(event.message_id, None)
