@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import UpdateOne
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, MessageNotModifiedError
@@ -57,7 +58,20 @@ batch_lock = asyncio.Lock()
 admin_input_state = {}      # {user_id: {"mode": ..., "panel_msg_id": ...}}
 media_group_buffer = {}     # {grouped_id: {"photo": msg, "video": msg, "task": asyncio.Task}}
 
-# ================= DATABASE HELPERS =================
+# ================= DATABASE INDEXES & HELPERS =================
+async def ensure_db_indexes():
+    """Creates compound and unique indexes on MongoDB collections for instant queries."""
+    try:
+        await queue_col.create_index("video_msg_id", unique=True, background=True)
+        await queue_col.create_index(
+            [("status", 1), ("priority_order", 1), ("video_msg_id", 1)],
+            background=True
+        )
+        await sched_log_col.create_index("msg_id", unique=True, background=True)
+        logger.info("MongoDB indexes verified.")
+    except Exception as e:
+        logger.warning(f"Index creation warning: {e}")
+
 async def get_config() -> dict:
     cfg = await config_col.find_one({"_id": "main_config"})
     if not cfg:
@@ -81,12 +95,16 @@ async def update_config(fields: dict):
         upsert=True
     )
 
-async def get_ordered_queue() -> list:
+async def get_queue_count() -> int:
+    """Instant indexed count query without fetching full documents."""
+    return await queue_col.count_documents({"status": "pending"})
+
+async def get_ordered_queue(limit: int = 500) -> list:
     cursor = queue_col.find({"status": "pending"}).sort([
         ("priority_order", 1),
         ("video_msg_id", 1)
-    ])
-    return await cursor.to_list(length=500)
+    ]).limit(limit)
+    return await cursor.to_list(length=limit)
 
 # ================= STORAGE CHANNEL MEDIA GROUP SYNC =================
 async def finalize_media_group(grouped_id: int):
@@ -128,10 +146,14 @@ async def finalize_media_group(grouped_id: int):
     )
     logger.info(f"Synced Media Group {grouped_id}: {file_name} ({size_mb})")
 
-async def sync_missing_from_channel():
+async def sync_missing_from_channel(scan_limit: int = 40):
+    """
+    Fast batch sync: fetches recent messages from Storage Channel and performs
+    a single bulk DB check + bulk write instead of N sequential queries.
+    """
     try:
         groups = {}
-        async for msg in user_client.iter_messages(STORAGE_CHANNEL_ID, limit=200):
+        async for msg in user_client.iter_messages(STORAGE_CHANNEL_ID, limit=scan_limit):
             if not msg.grouped_id:
                 continue
             gid = msg.grouped_id
@@ -142,41 +164,41 @@ async def sync_missing_from_channel():
             elif msg.video or (msg.document and msg.document.mime_type and msg.document.mime_type.startswith("video/")):
                 groups[gid]["video"] = msg
 
-        for gid, pair in groups.items():
-            if "photo" in pair and "video" in pair:
-                p_msg = pair["photo"]
-                v_msg = pair["video"]
-                exists = await queue_col.find_one({"video_msg_id": v_msg.id})
-                if not exists:
-                    raw_caption = (p_msg.raw_text or v_msg.raw_text or "").strip()
-                    file_name = raw_caption if raw_caption else f"video_{v_msg.id}.mp4"
-                    size_bytes = v_msg.file.size if (v_msg.file and v_msg.file.size) else 0
-                    size_mb = f"{size_bytes / (1024 * 1024):.1f} MB"
-                    await queue_col.insert_one({
-                        "grouped_id": gid,
-                        "photo_msg_id": p_msg.id,
-                        "video_msg_id": v_msg.id,
-                        "file_name": file_name,
-                        "size_mb": size_mb,
-                        "priority_order": v_msg.id,
-                        "status": "pending",
-                        "created_at": datetime.now(timezone.utc)
-                    })
+        valid_pairs = [
+            (gid, pair["photo"], pair["video"])
+            for gid, pair in groups.items()
+            if "photo" in pair and "video" in pair
+        ]
+        if not valid_pairs:
+            return
+
+        ops = []
+        now_utc = datetime.now(timezone.utc)
+        for gid, p_msg, v_msg in valid_pairs:
+            raw_caption = (p_msg.raw_text or v_msg.raw_text or "").strip()
+            file_name = raw_caption if raw_caption else f"video_{v_msg.id}.mp4"
+            size_bytes = v_msg.file.size if (v_msg.file and v_msg.file.size) else 0
+            size_mb = f"{size_bytes / (1024 * 1024):.1f} MB"
+            doc = {
+                "grouped_id": gid,
+                "photo_msg_id": p_msg.id,
+                "video_msg_id": v_msg.id,
+                "file_name": file_name,
+                "size_mb": size_mb,
+                "priority_order": v_msg.id,
+                "status": "pending",
+                "created_at": now_utc
+            }
+            ops.append(UpdateOne({"video_msg_id": v_msg.id}, {"$setOnInsert": doc}, upsert=True))
+
+        if ops:
+            await queue_col.bulk_write(ops, ordered=False)
     except Exception as e:
         logger.error(f"Channel sync error: {e}")
 
 # ================= SCHEDULE INSPECTION & AUTO-FILL LOGIC =================
 async def get_post_bot_schedule_breakdown(schedule_time_str: str, quota: int) -> dict:
-    """
-    2-Way Detection:
-    1) Checks tracked DB message IDs (`sched_log_col`) and exact `schedule_time_str` slot.
-    2) Any message scheduled outside `schedule_time_str` is counted as Manual.
-    3) If a day has MORE than `quota` posts scheduled inside the `schedule_time_str` slot
-       (e.g., 11 or 12 posts at 15:30 because manual posts were placed in the same slot),
-       the overflow (`same_slot_count - quota`) is also counted as Manual!
-    Returns {"YYYY-MM-DD": {"auto": int, "manual": int}}.
-    """
-    tracked_docs = await sched_log_col.find({}).to_list(length=500)
+    tracked_docs = await sched_log_col.find({}, {"msg_id": 1, "_id": 0}).to_list(length=500)
     tracked_auto_ids = {d["msg_id"] for d in tracked_docs if "msg_id" in d}
 
     raw_days = {}
@@ -216,8 +238,6 @@ async def get_post_bot_schedule_breakdown(schedule_time_str: str, quota: int) ->
         u_same = counts["untracked_same_slot"]
         other = counts["other_slot"]
 
-        # Up to `quota` total posts in the auto time-slot count as normal/auto posts;
-        # anything above `quota` in that same time-slot is treated as extra manual posts.
         remaining_auto_cap = max(0, quota - t_auto)
         adopted_normal = min(u_same, remaining_auto_cap)
         overflow_manual = max(0, u_same - adopted_normal)
@@ -329,7 +349,7 @@ async def post_single_now() -> tuple[bool, str]:
     async with batch_lock:
         cfg = await get_config()
         default_caption = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
-        items = await get_ordered_queue()
+        items = await get_ordered_queue(limit=1)
         if not items:
             return False, "Queue is empty!"
 
@@ -340,11 +360,6 @@ async def post_single_now() -> tuple[bool, str]:
         return False, "Failed to post item. Check logs."
 
 async def run_rolling_7day_topup() -> dict:
-    """
-    Checks the next 7 days (Day +1 to Day +7).
-    For any day with fewer than `batch_size` auto posts, schedules the missing count
-    at the exact `schedule_time` on that day (no second/minute offsets).
-    """
     if batch_lock.locked():
         return {"locked": True, "scheduled": 0, "needed": 0, "remaining_queue": 0}
 
@@ -358,7 +373,7 @@ async def run_rolling_7day_topup() -> dict:
         breakdown = await get_post_bot_schedule_breakdown(s_time, quota)
         now_lk = datetime.now(COLOMBO_TZ)
 
-        plan = []  # list of (day_str, target_dt_utc)
+        plan = []
         for offset in range(1, 8):
             day_lk = now_lk + timedelta(days=offset)
             day_str = day_lk.strftime("%Y-%m-%d")
@@ -372,10 +387,10 @@ async def run_rolling_7day_topup() -> dict:
 
         needed_total = len(plan)
         if needed_total == 0:
-            rem = await get_ordered_queue()
-            return {"locked": False, "scheduled": 0, "needed": 0, "remaining_queue": len(rem)}
+            rem_count = await get_queue_count()
+            return {"locked": False, "scheduled": 0, "needed": 0, "remaining_queue": rem_count}
 
-        queue_items = await get_ordered_queue()
+        queue_items = await get_ordered_queue(limit=needed_total)
         to_process = min(needed_total, len(queue_items))
         scheduled_ok = 0
 
@@ -394,19 +409,21 @@ async def run_rolling_7day_topup() -> dict:
             if idx < to_process - 1:
                 await asyncio.sleep(4.0)
 
-        rem = await get_ordered_queue()
+        rem_count = await get_queue_count()
         return {
             "locked": False,
             "scheduled": scheduled_ok,
             "needed": needed_total,
-            "remaining_queue": len(rem)
+            "remaining_queue": rem_count
         }
 
-# ================= SINGLE-MESSAGE ADMIN PANEL UI (CLEAN TEXT, NO BLUE BACKTICKS) =================
+# ================= SINGLE-MESSAGE ADMIN PANEL UI (FAST INDEXED QUERIES) =================
 async def build_main_panel():
-    cfg = await get_config()
-    items = await get_ordered_queue()
-    q_len = len(items)
+    # Run config & indexed count concurrently for instant panel rendering
+    cfg, q_len = await asyncio.gather(
+        get_config(),
+        get_queue_count()
+    )
     b_size = cfg.get("batch_size", 10)
     s_time = cfg.get("schedule_time", "15:30")
     active = cfg.get("active", True)
@@ -474,7 +491,7 @@ def register_handlers():
         if not is_admin(event):
             return
         admin_input_state.pop(event.sender_id, None)
-        await sync_missing_from_channel()
+        # Instant DB-backed panel render (no slow 200-message channel scan)
         text, buttons = await build_main_panel()
         await event.respond(text, buttons=buttons)
 
@@ -535,10 +552,11 @@ def register_handlers():
 
         try:
             if data == "panel_refresh":
-                await sync_missing_from_channel()
+                # Acknowledge immediately so the Telegram button spinner stops right away
+                await event.answer("Syncing...")
+                await sync_missing_from_channel(scan_limit=40)
                 text, buttons = await build_main_panel()
                 await event.edit(text, buttons=buttons)
-                await event.answer("Refreshed")
 
             elif data == "panel_schedule":
                 await event.answer("Checking schedule...")
@@ -614,7 +632,7 @@ def register_handlers():
                 if batch_lock.locked():
                     await event.answer("Task is already running!", alert=True)
                     return
-                items = await get_ordered_queue()
+                items = await get_ordered_queue(limit=1)
                 if not items:
                     await event.answer("Queue is empty!", alert=True)
                     return
@@ -682,21 +700,18 @@ async def auto_scheduler_loop():
 
                 next_trigger_date = date.fromisoformat(next_trigger_str)
 
-                # Catch-up safe: runs on or after trigger_date once schedule_time has passed
                 should_run = (
                     (today_date > next_trigger_date)
                     or (today_date == next_trigger_date and now_lk >= trigger_dt_today)
                 )
 
                 if should_run:
-                    # Advance trigger by +3 days (2-day gap: e.g., Mon -> Thu -> Sun)
                     upcoming_trigger = today_date + timedelta(days=3)
                     await update_config({"next_trigger_date": upcoming_trigger.strftime("%Y-%m-%d")})
                     logger.info(f"Running 3-day rolling 7-day top-up. Next trigger: {upcoming_trigger}")
 
                     res = await run_rolling_7day_topup()
 
-                    # Silent on normal success; alert only if queue is empty/low
                     if res["needed"] > 0 and res["scheduled"] < res["needed"]:
                         await bot_client.send_message(
                             ADMIN_ID,
@@ -711,7 +726,6 @@ async def auto_scheduler_loop():
                             )
                             await update_config({"last_low_queue_alert_date": today_str})
 
-                # Daily evening check (after 20:00 SL time) if tomorrow's manual post is missing
                 if now_lk.hour >= 20 and cfg.get("last_manual_warn_date") != today_str:
                     await update_config({"last_manual_warn_date": today_str})
                     breakdown = await get_post_bot_schedule_breakdown(s_time, quota)
@@ -744,6 +758,8 @@ async def start_services():
     queue_col = db["storage_queue"]
     config_col = db["bot_config"]
     sched_log_col = db["scheduled_log"]
+
+    await ensure_db_indexes()
 
     user_client = TelegramClient(
         StringSession(STRING_SESSION),
@@ -779,7 +795,8 @@ async def start_services():
         ]
     ))
 
-    await sync_missing_from_channel()
+    # Run initial channel sync in the background so startup is instant
+    asyncio.create_task(sync_missing_from_channel(scan_limit=200))
     asyncio.create_task(auto_scheduler_loop())
 
     app = web.Application()
