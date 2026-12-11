@@ -149,7 +149,7 @@ async def finalize_media_group(grouped_id: int):
 async def sync_missing_from_channel(scan_limit: int = 40):
     """
     Fast batch sync: fetches recent messages from Storage Channel and performs
-    a single bulk DB check + bulk write instead of N sequential queries.
+    a single bulk write instead of N sequential queries.
     """
     try:
         groups = {}
@@ -271,7 +271,13 @@ async def process_single_queue_item(
     default_caption: str,
     schedule_dt_utc: datetime | None,
     target_day_str: str | None = None
-) -> bool:
+) -> str:
+    """
+    Returns:
+      - "ok"      : Successfully processed and scheduled/posted.
+      - "missing" : Message already removed from Storage Channel (deleted from DB; caller can pick backup item).
+      - "failed"  : Temporary failure or timeout (item remains in queue for retry).
+    """
     video_msg_id = item["video_msg_id"]
     photo_msg_id = item["photo_msg_id"]
 
@@ -282,7 +288,7 @@ async def process_single_queue_item(
         if not photo_msg or not video_msg:
             logger.warning(f"Item {video_msg_id} missing in channel. Marking removed.")
             await queue_col.delete_one({"_id": item["_id"]})
-            return False
+            return "missing"
 
         file_link = None
         for attempt in range(2):
@@ -308,7 +314,7 @@ async def process_single_queue_item(
 
         if not file_link:
             logger.error(f"Failed getting link after retry for video {video_msg_id}")
-            return False
+            return "failed"
 
         post_payload = f"{default_caption}\n\n{file_link}"
         sent_msg = await user_client.send_file(
@@ -332,15 +338,15 @@ async def process_single_queue_item(
         await user_client.delete_messages(STORAGE_CHANNEL_ID, [photo_msg_id, video_msg_id])
         await queue_col.delete_one({"_id": item["_id"]})
         logger.info(f"Processed & cleaned up item: {item.get('file_name')}")
-        return True
+        return "ok"
 
     except FloodWaitError as fw:
         logger.warning(f"FloodWait {fw.seconds}s during item {video_msg_id}. Sleeping...")
         await asyncio.sleep(fw.seconds + 2)
-        return False
+        return "failed"
     except Exception as e:
         logger.error(f"Failed processing item {video_msg_id}: {e}")
-        return False
+        return "failed"
 
 async def post_single_now() -> tuple[bool, str]:
     if batch_lock.locked():
@@ -349,17 +355,26 @@ async def post_single_now() -> tuple[bool, str]:
     async with batch_lock:
         cfg = await get_config()
         default_caption = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
-        items = await get_ordered_queue(limit=1)
-        if not items:
-            return False, "Queue is empty!"
+        while True:
+            items = await get_ordered_queue(limit=1)
+            if not items:
+                return False, "Queue is empty!"
 
-        target = items[0]
-        ok = await process_single_queue_item(target, default_caption, schedule_dt_utc=None)
-        if ok:
-            return True, f"Posted: {target.get('file_name', 'Video')}"
-        return False, "Failed to post item. Check logs."
+            target = items[0]
+            status = await process_single_queue_item(target, default_caption, schedule_dt_utc=None)
+            if status == "ok":
+                return True, f"Posted: {target.get('file_name', 'Video')}"
+            if status == "missing":
+                continue
+            return False, "Failed to post item. Check logs."
 
 async def run_rolling_7day_topup() -> dict:
+    """
+    Fills missing auto posts for Day +1 to Day +7.
+    Uses a resilient slot-filling loop: if an item is missing or temporarily fails,
+    pulls the next available backup item from the queue so every needed slot is filled
+    as long as queue items remain.
+    """
     if batch_lock.locked():
         return {"locked": True, "scheduled": 0, "needed": 0, "remaining_queue": 0}
 
@@ -390,24 +405,35 @@ async def run_rolling_7day_topup() -> dict:
             rem_count = await get_queue_count()
             return {"locked": False, "scheduled": 0, "needed": 0, "remaining_queue": rem_count}
 
-        queue_items = await get_ordered_queue(limit=needed_total)
-        to_process = min(needed_total, len(queue_items))
+        # Fetch extra buffer items in case a few items were deleted or time out
+        candidate_items = await get_ordered_queue(limit=needed_total + 15)
+        cand_idx = 0
+        slot_idx = 0
         scheduled_ok = 0
 
-        for idx in range(to_process):
-            item = queue_items[idx]
-            day_str, target_utc = plan[idx]
-            ok = await process_single_queue_item(
+        while slot_idx < needed_total and cand_idx < len(candidate_items):
+            item = candidate_items[cand_idx]
+            cand_idx += 1
+            day_str, target_utc = plan[slot_idx]
+
+            status = await process_single_queue_item(
                 item=item,
                 default_caption=default_caption,
                 schedule_dt_utc=target_utc,
                 target_day_str=day_str
             )
-            if ok:
-                scheduled_ok += 1
 
-            if idx < to_process - 1:
-                await asyncio.sleep(4.0)
+            if status == "ok":
+                scheduled_ok += 1
+                slot_idx += 1
+                if slot_idx < needed_total and cand_idx < len(candidate_items):
+                    await asyncio.sleep(4.0)
+            elif status == "missing":
+                # Item was manually deleted from channel; immediately pick next backup without advancing slot_idx
+                continue
+            else:
+                # Temporary link timeout; advance candidate to fill this slot with next video
+                await asyncio.sleep(2.0)
 
         rem_count = await get_queue_count()
         return {
@@ -418,8 +444,16 @@ async def run_rolling_7day_topup() -> dict:
         }
 
 # ================= SINGLE-MESSAGE ADMIN PANEL UI (FAST INDEXED QUERIES) =================
+def format_next_run_label(next_trigger_str: str, s_time: str) -> str:
+    if not next_trigger_str:
+        return f"Today | ⏰ {s_time}"
+    try:
+        d_obj = date.fromisoformat(next_trigger_str)
+        return f"{d_obj.strftime('%b %d %a')} | ⏰ {s_time}"
+    except Exception:
+        return f"{next_trigger_str} | ⏰ {s_time}"
+
 async def build_main_panel():
-    # Run config & indexed count concurrently for instant panel rendering
     cfg, q_len = await asyncio.gather(
         get_config(),
         get_queue_count()
@@ -428,16 +462,19 @@ async def build_main_panel():
     s_time = cfg.get("schedule_time", "15:30")
     active = cfg.get("active", True)
     cap = cfg.get("default_caption", DEFAULT_CAPTION_INIT)
+    next_trig = cfg.get("next_trigger_date", "")
 
     days_est = round(q_len / b_size, 1) if b_size > 0 else 0
     status_str = "🟢 ACTIVE" if active else "🔴 PAUSED"
     cap_preview = f"{cap[:35]}..." if len(cap) > 35 else cap
+    next_run_str = format_next_run_label(next_trig, s_time)
 
     text = (
         f"⚙️ **HOT LANKA CONTROL PANEL**\n\n"
         f"• **Status:** {status_str}\n"
         f"• **Queue:** {q_len} Items (~{days_est} Days)\n"
         f"• **Batch:** {b_size} | ⏰ {s_time}\n"
+        f"• **Next Run:** {next_run_str}\n"
         f"• **Caption:** {cap_preview}"
     )
 
@@ -491,7 +528,6 @@ def register_handlers():
         if not is_admin(event):
             return
         admin_input_state.pop(event.sender_id, None)
-        # Instant DB-backed panel render (no slow 200-message channel scan)
         text, buttons = await build_main_panel()
         await event.respond(text, buttons=buttons)
 
@@ -501,6 +537,15 @@ def register_handlers():
             return
         text, buttons = await build_main_panel()
         await event.respond(text, buttons=buttons)
+
+    @bot_client.on(events.NewMessage(pattern=r"^/reset_cycle$"))
+    async def cmd_reset_cycle(event):
+        if not is_admin(event):
+            return
+        today_str = datetime.now(COLOMBO_TZ).strftime("%Y-%m-%d")
+        await update_config({"next_trigger_date": today_str})
+        text, buttons = await build_main_panel()
+        await event.respond(f"✅ Next trigger date reset to Today ({today_str}).\n\n{text}", buttons=buttons)
 
     @bot_client.on(events.NewMessage(pattern=r"^/cancel$"))
     async def cmd_cancel(event):
@@ -552,7 +597,6 @@ def register_handlers():
 
         try:
             if data == "panel_refresh":
-                # Acknowledge immediately so the Telegram button spinner stops right away
                 await event.answer("Syncing...")
                 await sync_missing_from_channel(scan_limit=40)
                 text, buttons = await build_main_panel()
@@ -706,25 +750,30 @@ async def auto_scheduler_loop():
                 )
 
                 if should_run:
-                    upcoming_trigger = today_date + timedelta(days=3)
-                    await update_config({"next_trigger_date": upcoming_trigger.strftime("%Y-%m-%d")})
-                    logger.info(f"Running 3-day rolling 7-day top-up. Next trigger: {upcoming_trigger}")
-
-                    res = await run_rolling_7day_topup()
-
-                    if res["needed"] > 0 and res["scheduled"] < res["needed"]:
-                        await bot_client.send_message(
-                            ADMIN_ID,
-                            f"⚠️ Queue low: scheduled {res['scheduled']}/{res['needed']} posts. Upload more videos."
-                        )
-                        await update_config({"last_low_queue_alert_date": today_str})
-                    elif res["remaining_queue"] < LOW_QUEUE_THRESHOLD:
+                    q_before = await get_queue_count()
+                    if q_before == 0:
+                        # Do not skip 3-day cycle on an empty queue; alert once per day and wait for uploads
                         if cfg.get("last_low_queue_alert_date") != today_str:
                             await bot_client.send_message(
                                 ADMIN_ID,
-                                f"⚠️ Low queue: only {res['remaining_queue']} videos left."
+                                "⚠️ Queue empty: upload videos to schedule."
                             )
                             await update_config({"last_low_queue_alert_date": today_str})
+                    else:
+                        upcoming_trigger = today_date + timedelta(days=3)
+                        await update_config({"next_trigger_date": upcoming_trigger.strftime("%Y-%m-%d")})
+                        logger.info(f"Running 3-day rolling 7-day top-up. Next trigger: {upcoming_trigger}")
+
+                        res = await run_rolling_7day_topup()
+
+                        # Only send low-queue warning when remaining queue is genuinely below threshold (< 20)
+                        if res["remaining_queue"] < LOW_QUEUE_THRESHOLD:
+                            if cfg.get("last_low_queue_alert_date") != today_str:
+                                await bot_client.send_message(
+                                    ADMIN_ID,
+                                    f"⚠️ Low queue: only {res['remaining_queue']} videos left."
+                                )
+                                await update_config({"last_low_queue_alert_date": today_str})
 
                 if now_lk.hour >= 20 and cfg.get("last_manual_warn_date") != today_str:
                     await update_config({"last_manual_warn_date": today_str})
@@ -791,11 +840,11 @@ async def start_services():
         commands=[
             BotCommand(command="admin", description="Open Control Panel"),
             BotCommand(command="status", description="Check Queue Status"),
+            BotCommand(command="reset_cycle", description="Trigger Auto-Schedule Today"),
             BotCommand(command="cancel", description="Cancel Input")
         ]
     ))
 
-    # Run initial channel sync in the background so startup is instant
     asyncio.create_task(sync_missing_from_channel(scan_limit=200))
     asyncio.create_task(auto_scheduler_loop())
 
