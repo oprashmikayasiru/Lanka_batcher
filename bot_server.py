@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone, date
 from zoneinfo import ZoneInfo
-
+ 
 from aiohttp import web
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import UpdateOne
@@ -492,7 +492,8 @@ async def build_main_panel():
             Button.inline(f"{'🟢 Active' if active else '🔴 Paused'}", b"toggle_status")
         ],
         [
-            Button.inline("🔄 Refresh", b"panel_refresh")
+            Button.inline("🔄 Refresh", b"panel_refresh"),
+            Button.inline("⚡ Run Immediately", b"panel_run_now_confirm")
         ]
     ]
     return text, buttons
@@ -509,20 +510,11 @@ async def build_schedule_view():
         day_lk = now_lk + timedelta(days=offset)
         day_str = day_lk.strftime("%Y-%m-%d")
         label = day_lk.strftime("%b %d %a")
-
-        day_info = breakdown.get(day_str, {})
-        a_cnt = day_info.get("auto", 0)
-        m_cnt = day_info.get("manual", 0)
-
-        if a_cnt >= b_size:
-            icon = "✅"
-        elif a_cnt > 0:
-            icon = "⚠️"
+        m_cnt = breakdown.get(day_str, {}).get("manual", 0)
+        if m_cnt > 0:
+            lines.append(f"✅ {label} — +{m_cnt} Manual")
         else:
-            icon = "❌"
-
-        manual_part = f"+{m_cnt} Manual" if m_cnt > 0 else "No Manual"
-        lines.append(f"{icon} {label} — Auto: {a_cnt}/{b_size} | {manual_part}")
+            lines.append(f"❌ {label} — No Manual")
 
     buttons = [[Button.inline("⬅️ Back", b"panel_back")]]
     return "\n".join(lines), buttons
@@ -610,6 +602,58 @@ def register_handlers():
                 await sync_missing_from_channel(scan_limit=40)
                 text, buttons = await build_main_panel()
                 await event.edit(text, buttons=buttons)
+
+            elif data == "panel_run_now_confirm":
+                if batch_lock.locked():
+                    await event.answer("Task is already running!", alert=True)
+                    return
+                q_len = await get_queue_count()
+                if q_len == 0:
+                    await event.answer("Queue is empty!", alert=True)
+                    return
+                cfg = await get_config()
+                s_time = cfg.get("schedule_time", "15:30")
+                b_size = cfg.get("batch_size", 10)
+                buttons = [
+                    [Button.inline("✅ Confirm & Run", b"panel_run_now_exec"), Button.inline("❌ Cancel", b"panel_back")]
+                ]
+                warn_msg = (
+                    f"⚠️ **Run 7-Day Auto-Schedule Immediately?**\n\n"
+                    f"• This will fill missing auto posts ({b_size}/day) for the next 7 days at **{s_time}** and advance the 3-day cycle.\n"
+                    f"• Queue Available: **{q_len}** items"
+                )
+                await event.edit(warn_msg, buttons=buttons)
+
+            elif data == "panel_run_now_exec":
+                if batch_lock.locked():
+                    await event.answer("Task is already running!", alert=True)
+                    return
+                await event.answer("Starting scheduler...")
+                await event.edit("⏳ **Running 7-Day Auto-Schedule now... Please wait.**", buttons=None)
+
+                now_lk = datetime.now(COLOMBO_TZ)
+                today_date = now_lk.date()
+                today_str = today_date.strftime("%Y-%m-%d")
+                upcoming_trigger = today_date + timedelta(days=3)
+                await update_config({"next_trigger_date": upcoming_trigger.strftime("%Y-%m-%d")})
+
+                res = await run_rolling_7day_topup()
+
+                if res.get("remaining_queue", 0) < LOW_QUEUE_THRESHOLD:
+                    cfg = await get_config()
+                    if cfg.get("last_low_queue_alert_date") != today_str:
+                        await bot_client.send_message(
+                            ADMIN_ID,
+                            f"⚠️ Low queue: only {res['remaining_queue']} videos left."
+                        )
+                        await update_config({"last_low_queue_alert_date": today_str})
+
+                text, buttons = await build_main_panel()
+                if res["needed"] == 0:
+                    prefix = "✅ All 7 days are already full!"
+                else:
+                    prefix = f"✅ Scheduled {res['scheduled']}/{res['needed']} posts!"
+                await event.edit(f"{prefix}\n\n{text}", buttons=buttons)
 
             elif data == "panel_schedule":
                 await event.answer("Checking schedule...")
