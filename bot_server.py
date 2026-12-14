@@ -480,6 +480,9 @@ async def build_main_panel():
 
     buttons = [
         [
+            Button.inline("⚡ Run Immediately", b"panel_run_now_confirm")
+        ],
+        [
             Button.inline("🚀 Post Now", b"panel_post_confirm"),
             Button.inline("🗓 Schedule", b"panel_schedule")
         ],
@@ -493,9 +496,6 @@ async def build_main_panel():
         ],
         [
             Button.inline("🔄 Refresh", b"panel_refresh")
-        ],
-        [
-            Button.inline("⚡ Run Immediately", b"panel_run_now_confirm")
         ]
     ]
     return text, buttons
