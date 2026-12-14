@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone, date
 from zoneinfo import ZoneInfo
- 
+
 from aiohttp import web
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import UpdateOne
@@ -504,16 +504,25 @@ async def build_schedule_view():
     breakdown = await get_post_bot_schedule_breakdown(s_time, b_size)
     now_lk = datetime.now(COLOMBO_TZ)
 
-    lines = [f"🗓 **WEEK SCHEDULE (Auto: {b_size}/day)**\n"]
+    lines = ["🗓 **WEEK SCHEDULE**\n"]
     for offset in range(1, 8):
         day_lk = now_lk + timedelta(days=offset)
         day_str = day_lk.strftime("%Y-%m-%d")
         label = day_lk.strftime("%b %d %a")
-        m_cnt = breakdown.get(day_str, {}).get("manual", 0)
-        if m_cnt > 0:
-            lines.append(f"✅ {label} — +{m_cnt} Manual")
+
+        day_info = breakdown.get(day_str, {})
+        a_cnt = day_info.get("auto", 0)
+        m_cnt = day_info.get("manual", 0)
+
+        if a_cnt >= b_size:
+            icon = "✅"
+        elif a_cnt > 0:
+            icon = "⚠️"
         else:
-            lines.append(f"❌ {label} — No Manual")
+            icon = "❌"
+
+        manual_part = f"+{m_cnt} Manual" if m_cnt > 0 else "No Manual"
+        lines.append(f"{icon} {label} — Auto: {a_cnt}/{b_size} | {manual_part}")
 
     buttons = [[Button.inline("⬅️ Back", b"panel_back")]]
     return "\n".join(lines), buttons
