@@ -517,9 +517,9 @@ async def build_schedule_view():
         a_cnt = day_info.get("auto", 0)
         m_cnt = day_info.get("manual", 0)
 
-        if a_cnt >= b_size:
+        if a_cnt >= b_size and m_cnt > 0:
             icon = "✅"
-        elif a_cnt > 0:
+        elif a_cnt > 0 or m_cnt > 0:
             icon = "⚠️"
         else:
             icon = "❌"
