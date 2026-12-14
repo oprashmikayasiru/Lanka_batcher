@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone, date
 from zoneinfo import ZoneInfo
- 
+
 from aiohttp import web
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import UpdateOne
@@ -492,7 +492,9 @@ async def build_main_panel():
             Button.inline(f"{'🟢 Active' if active else '🔴 Paused'}", b"toggle_status")
         ],
         [
-            Button.inline("🔄 Refresh", b"panel_refresh"),
+            Button.inline("🔄 Refresh", b"panel_refresh")
+        ],
+        [
             Button.inline("⚡ Run Immediately", b"panel_run_now_confirm")
         ]
     ]
@@ -510,11 +512,20 @@ async def build_schedule_view():
         day_lk = now_lk + timedelta(days=offset)
         day_str = day_lk.strftime("%Y-%m-%d")
         label = day_lk.strftime("%b %d %a")
-        m_cnt = breakdown.get(day_str, {}).get("manual", 0)
-        if m_cnt > 0:
-            lines.append(f"✅ {label} — +{m_cnt} Manual")
+
+        day_info = breakdown.get(day_str, {})
+        a_cnt = day_info.get("auto", 0)
+        m_cnt = day_info.get("manual", 0)
+
+        if a_cnt >= b_size:
+            icon = "✅"
+        elif a_cnt > 0:
+            icon = "⚠️"
         else:
-            lines.append(f"❌ {label} — No Manual")
+            icon = "❌"
+
+        manual_part = f"+{m_cnt} Manual" if m_cnt > 0 else "No Manual"
+        lines.append(f"{icon} {label} — Auto: {a_cnt}/{b_size} | {manual_part}")
 
     buttons = [[Button.inline("⬅️ Back", b"panel_back")]]
     return "\n".join(lines), buttons
