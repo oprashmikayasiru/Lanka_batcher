@@ -1,5 +1,6 @@
 import os
 import re
+import io
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone, date
@@ -316,10 +317,19 @@ async def process_single_queue_item(
             logger.error(f"Failed getting link after retry for video {video_msg_id}")
             return "failed"
 
+        # Download photo bytes to upload as a FRESH photo (prevents expired file_reference error after channel deletion)
+        photo_bytes = await user_client.download_media(photo_msg, file=bytes)
+        if not photo_bytes:
+            logger.error(f"Failed downloading photo bytes for {photo_msg_id}")
+            return "failed"
+
+        photo_buf = io.BytesIO(photo_bytes)
+        photo_buf.name = f"post_{photo_msg_id}.jpg"
+
         post_payload = f"{default_caption}\n\n{file_link}"
         sent_msg = await user_client.send_file(
             entity=POST_BOT,
-            file=photo_msg.media,
+            file=photo_buf,
             caption=post_payload,
             schedule=schedule_dt_utc
         )
@@ -337,7 +347,7 @@ async def process_single_queue_item(
 
         await user_client.delete_messages(STORAGE_CHANNEL_ID, [photo_msg_id, video_msg_id])
         await queue_col.delete_one({"_id": item["_id"]})
-        logger.info(f"Processed & cleaned up item: {item.get('file_name')}")
+        logger.info(f"Processed (fresh upload) & cleaned up item: {item.get('file_name')}")
         return "ok"
 
     except FloodWaitError as fw:
@@ -405,7 +415,6 @@ async def run_rolling_7day_topup() -> dict:
             rem_count = await get_queue_count()
             return {"locked": False, "scheduled": 0, "needed": 0, "remaining_queue": rem_count}
 
-        # Fetch extra buffer items in case a few items were deleted or time out
         candidate_items = await get_ordered_queue(limit=needed_total + 15)
         cand_idx = 0
         slot_idx = 0
@@ -429,10 +438,8 @@ async def run_rolling_7day_topup() -> dict:
                 if slot_idx < needed_total and cand_idx < len(candidate_items):
                     await asyncio.sleep(4.0)
             elif status == "missing":
-                # Item was manually deleted from channel; immediately pick next backup without advancing slot_idx
                 continue
             else:
-                # Temporary link timeout; advance candidate to fill this slot with next video
                 await asyncio.sleep(2.0)
 
         rem_count = await get_queue_count()
@@ -816,7 +823,6 @@ async def auto_scheduler_loop():
                 if should_run:
                     q_before = await get_queue_count()
                     if q_before == 0:
-                        # Do not skip 3-day cycle on an empty queue; alert once per day and wait for uploads
                         if cfg.get("last_low_queue_alert_date") != today_str:
                             await bot_client.send_message(
                                 ADMIN_ID,
@@ -830,7 +836,6 @@ async def auto_scheduler_loop():
 
                         res = await run_rolling_7day_topup()
 
-                        # Only send low-queue warning when remaining queue is genuinely below threshold (< 20)
                         if res["remaining_queue"] < LOW_QUEUE_THRESHOLD:
                             if cfg.get("last_low_queue_alert_date") != today_str:
                                 await bot_client.send_message(
